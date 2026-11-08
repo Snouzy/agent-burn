@@ -126,6 +126,23 @@ Extra-usage amounts are dollars. Absent amounts are null, not zero. These
 current account meters are distinct from historical API-equivalent spend and
 are omitted in offline mode.
 
+### Claude accounts managed by claude-swap
+
+When [claude-swap](https://github.com/realiti4/claude-swap) (`cswap`) manages
+more than one Claude Code account, live `agent-burn summary --value --json` also
+includes `claudeAccounts`, one object per account in cswap's slot order:
+`number`, `email`, `alias`, `active`, `error` (cswap's last refresh error, such
+as `http-429`), the same meter keys as `claudeAccount` (`sessionUsedPercent`,
+`sessionResetsAtMs`, `weeklyUsedPercent`, `weeklyResetsAtMs`, `scoped`), the
+pay-as-you-go spend (`spendUsed`, `spendLimit`, `spendUsedPercent`,
+`spendCurrency`), `fetchedAtMs`, and `stale`. Agent Burn reads `cswap list
+--json`, which serves cswap's cached readings, so listing the accounts sends no
+extra request to Anthropic. `stale` is true when cswap could not refresh the
+account and the meters are its last good reading; a window whose reset time
+has passed is dropped. For the active account, Agent Burn's own live reading
+replaces a missing cswap reading. The list is omitted in offline mode and when
+cswap is not installed.
+
 ### Kimi Code account meters
 
 Live `agent-burn summary --value --json` can include `kimiAccount` when Kimi Code

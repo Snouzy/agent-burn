@@ -108,9 +108,14 @@ pub(super) fn run(args: SummaryArgs) -> Result<()> {
         }
         if value
             && (shared.agents.is_empty() || shared.agents.iter().any(|agent| agent == "claude"))
-            && let Some(account) = claude::load_account(shared.offline)
         {
-            output["claudeAccount"] = account;
+            if let Some(account) = claude::load_account(shared.offline) {
+                output["claudeAccount"] = account;
+            }
+            let live = claude::usage_limits(shared.offline);
+            if let Some(accounts) = claude::load_accounts(shared.offline, live.as_ref()) {
+                output["claudeAccounts"] = accounts;
+            }
         }
         if value
             && (shared.agents.is_empty() || shared.agents.iter().any(|agent| agent == "kimi"))

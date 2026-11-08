@@ -44,3 +44,8 @@ OAuth token. The parser accepts the modern `limits` array (`session`,
 `weekly_all`, `weekly_scoped`) and the older top-level `five_hour` /
 `seven_day` windows, plus `extra_usage` or `spend` credits. `--offline`
 omits the account object.
+
+With several accounts managed by claude-swap, live `summary --value --json`
+also includes `claudeAccounts`, read from `cswap list --json` (`accounts.rs`).
+cswap serves its own cached readings, so this adds no request to the
+rate-limited usage endpoint. Agent Burn asks that endpoint at most once per run.

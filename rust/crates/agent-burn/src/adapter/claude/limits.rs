@@ -1,4 +1,4 @@
-use std::{fs, time::Duration};
+use std::{fs, sync::OnceLock, time::Duration};
 
 use serde_json::{Value, json};
 
@@ -48,8 +48,12 @@ pub(crate) fn usage_limits(offline: bool) -> Option<ClaudeUsageLimits> {
     if offline {
         return None;
     }
-    let token = oauth_token()?;
-    fetch_usage_limits(&token)
+    // A summary reads these meters several times. Ask Anthropic once per run:
+    // the endpoint allows only about 30 requests an hour per account.
+    static LIMITS: OnceLock<Option<ClaudeUsageLimits>> = OnceLock::new();
+    LIMITS
+        .get_or_init(|| fetch_usage_limits(&oauth_token()?))
+        .clone()
 }
 
 /// Current Claude meters for `summary --value --json`, omitted when offline or empty.
@@ -311,7 +315,7 @@ fn json_percent(value: &Value) -> Option<f64> {
 /// Parse an RFC 3339 reset time, tolerating the sub-millisecond precision the
 /// usage endpoint emits (e.g. `…:59.434813+00:00`) which the strict shared
 /// parser rejects. Sub-second digits are truncated to milliseconds.
-fn parse_reset_time(value: &str) -> Option<TimestampMs> {
+pub(super) fn parse_reset_time(value: &str) -> Option<TimestampMs> {
     if let Some(timestamp) = parse_ts_timestamp(value) {
         return Some(timestamp);
     }

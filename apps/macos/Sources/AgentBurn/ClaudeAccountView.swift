@@ -49,12 +49,36 @@ struct ClaudeScopedLimit: Codable, Sendable, Identifiable {
   var id: String { name }
 }
 
+/// One Claude Code account managed by claude-swap (`cswap list --json`).
+struct ClaudeSwapAccount: Codable, Sendable, Identifiable {
+  let number: Int?
+  let email: String
+  let alias: String?
+  let active: Bool
+  let error: String?
+  let sessionUsedPercent: Double?
+  let sessionResetsAtMs: Double?
+  let weeklyUsedPercent: Double?
+  let weeklyResetsAtMs: Double?
+  let scoped: [ClaudeScopedLimit]
+  let spendUsed: Double?
+  let spendLimit: Double?
+  let spendCurrency: String?
+  let fetchedAtMs: Double?
+  /// cswap could not refresh this account; the meters are its last good reading.
+  let stale: Bool
+  var id: String { email }
+  var name: String { alias ?? email }
+}
+
 /// One card for every Claude meter: the weekly quota chart, a smaller 5-hour
 /// session chart, then slim rows for model-scoped limits and extra usage.
 struct ClaudeAccountView: View {
   @Environment(UsageStore.self) private var store
   let account: ClaudeAccount?
   let plan: SubscriptionAgent?
+  /// Every account claude-swap manages; shown when there is more than one.
+  var accounts: [ClaudeSwapAccount] = []
   private var now: Date { store.quotaCheckDate }
   private var tint: Color { BurnTheme.color(for: "claude") }
 
@@ -90,6 +114,10 @@ struct ClaudeAccountView: View {
                   ?? "Enabled this cycle")
             }
           }
+        }
+        if accounts.count > 1 {
+          Divider()
+          ClaudeSwapAccountsView(accounts: accounts)
         }
         if account == nil {
           Text(
@@ -145,6 +173,64 @@ struct ClaudeAccountView: View {
         title: "Session · 5 hours", used: account?.sessionUsedPercent,
         detail: "Resets " + claudeDate(account?.sessionResetsAtMs, time: true))
     }
+  }
+}
+
+/// The weekly, session and model meters of every account claude-swap manages,
+/// in cswap's slot order, so a glance shows which account still has room.
+struct ClaudeSwapAccountsView: View {
+  let accounts: [ClaudeSwapAccount]
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      Label("Accounts · cswap", systemImage: "person.2").font(.subheadline.weight(.semibold))
+      ForEach(accounts) { account in
+        VStack(alignment: .leading, spacing: 10) {
+          HStack(spacing: 6) {
+            Text(account.name).font(.subheadline.weight(.medium))
+              .lineLimit(1).truncationMode(.middle)
+            if account.active { StatusBadge(text: "Active") }
+            if account.stale {
+              Image(systemName: "clock.badge.exclamationmark").foregroundStyle(.orange)
+                .help(staleHelp(account))
+                .accessibilityLabel(staleHelp(account))
+            }
+            Spacer()
+          }
+          if account.weeklyUsedPercent != nil {
+            ClaudeMeterRow(
+              title: "Weekly", used: account.weeklyUsedPercent,
+              detail: "Resets " + claudeDate(account.weeklyResetsAtMs))
+          }
+          if account.sessionUsedPercent != nil {
+            ClaudeMeterRow(
+              title: "Session · 5 hours", used: account.sessionUsedPercent,
+              detail: "Resets " + claudeDate(account.sessionResetsAtMs, time: true))
+          }
+          ForEach(account.scoped.filter { $0.usedPercent != nil }) { window in
+            ClaudeMeterRow(
+              title: window.name + " weekly", used: window.usedPercent,
+              detail: "Resets " + claudeDate(window.resetsAtMs))
+          }
+          if !hasReading(account) {
+            Text("No current reading. cswap refreshes this account on its next check.")
+              .font(.caption).foregroundStyle(.secondary)
+          }
+        }
+      }
+    }
+  }
+
+  private func hasReading(_ account: ClaudeSwapAccount) -> Bool {
+    account.weeklyUsedPercent != nil || account.sessionUsedPercent != nil
+      || account.scoped.contains { $0.usedPercent != nil }
+  }
+
+  private func staleHelp(_ account: ClaudeSwapAccount) -> String {
+    let reading =
+      account.fetchedAtMs.map { "Last reading " + claudeDate($0, time: true) }
+      ?? "No reading yet"
+    return reading + ". cswap could not refresh it" + (account.error.map { " (\($0))" } ?? "") + "."
   }
 }
 
