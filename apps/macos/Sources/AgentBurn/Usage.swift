@@ -8,6 +8,7 @@ struct SummaryReport: Codable, Sendable {
   let subscription: SubscriptionReport?
   var cursorAccount: CursorAccount? = nil
   var claudeAccount: ClaudeAccount? = nil
+  var claudeAccounts: [ClaudeSwapAccount]? = nil
   var kimiAccount: KimiAccount? = nil
   var projects: [ProjectUsage]? = nil
 }

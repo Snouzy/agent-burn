@@ -37,3 +37,19 @@ import Testing
   #expect(BurnTheme.remainingTone(15) == .orange)
   #expect(BurnTheme.remainingTone(14.9) == BurnTheme.behind)
 }
+
+@Test func claudeSwapAccountsSurviveArchivalProjection() throws {
+  let report = try JSONDecoder().decode(
+    SummaryReport.self,
+    from: Data(
+      """
+      {"totals":{"totalCost":0,"totalTokens":0},"agents":[],"models":[],"claudeAccounts":[{"number":1,"email":"one@example.com","alias":null,"active":true,"error":"http-429","weeklyUsedPercent":73,"scoped":[{"name":"Fable","usedPercent":100}],"stale":true},{"number":2,"email":"two@example.com","alias":"perso","active":false,"weeklyUsedPercent":89,"weeklyResetsAtMs":1794549600602,"scoped":[],"spendUsed":1.45,"spendLimit":250,"spendCurrency":"EUR","stale":false}]}
+      """.utf8))
+  let accounts = MetricsArchive().report(period: .all, live: report).claudeAccounts ?? []
+  #expect(accounts.map(\.email) == ["one@example.com", "two@example.com"])
+  #expect(accounts[0].active && accounts[0].stale && accounts[0].error == "http-429")
+  #expect(accounts[1].name == "perso")
+  #expect(accounts[0].name == "one@example.com")
+  #expect(accounts[1].weeklyUsedPercent == 89)
+  #expect(accounts[1].spendCurrency == "EUR")
+}

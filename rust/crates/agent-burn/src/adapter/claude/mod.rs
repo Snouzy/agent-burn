@@ -1,3 +1,4 @@
+mod accounts;
 mod cache;
 mod daily;
 mod limits;
@@ -6,6 +7,7 @@ mod paths;
 mod plan;
 mod scan;
 
+pub(crate) use accounts::load_accounts;
 pub(crate) use limits::{load_account, usage_limits};
 pub(crate) use plan::detected_plan_tier;
 

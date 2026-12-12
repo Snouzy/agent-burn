@@ -282,7 +282,8 @@ struct NativeUsageView: View {
     } else if agent == "claude" {
       ClaudeAccountView(
         account: store.summary?.claudeAccount,
-        plan: store.summary?.subscription?.agents.first { $0.agent == "claude" })
+        plan: store.summary?.subscription?.agents.first { $0.agent == "claude" },
+        accounts: store.summary?.claudeAccounts ?? [])
     } else if agent == "kimi" {
       KimiAccountView(
         account: store.summary?.kimiAccount,

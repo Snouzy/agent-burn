@@ -333,6 +333,9 @@ final class UsageStore {
     summary?.claudeAccount =
       cache?.summaries.values.sorted { $0.date > $1.date }
       .compactMap { $0.report.claudeAccount }.first
+    summary?.claudeAccounts =
+      cache?.summaries.values.sorted { $0.date > $1.date }
+      .compactMap { $0.report.claudeAccounts }.first
     summary?.kimiAccount =
       cache?.summaries.values.sorted { $0.date > $1.date }
       .compactMap { $0.report.kimiAccount }.first
