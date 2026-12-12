@@ -1,8 +1,11 @@
 mod accounts;
+mod cache;
 mod daily;
 mod limits;
+mod loader;
 mod paths;
 mod plan;
+mod scan;
 
 pub(crate) use accounts::load_accounts;
 pub(crate) use limits::{load_account, usage_limits};
@@ -141,11 +144,17 @@ pub(crate) fn filter_loaded_entries_by_date(entries: &mut Vec<LoadedEntry>, shar
 }
 
 pub(crate) fn chunk_file_indexes_by_size(files: &[PathBuf], chunk_count: usize) -> Vec<Vec<usize>> {
-    let mut weighted_indexes = Vec::with_capacity(files.len());
-    for (index, file) in files.iter().enumerate() {
-        let size = fs::metadata(file).map_or(0, |metadata| metadata.len());
-        weighted_indexes.push((index, size));
-    }
+    let sizes = files
+        .iter()
+        .map(|file| fs::metadata(file).map_or(0, |metadata| metadata.len()))
+        .collect::<Vec<_>>();
+    chunk_indexes_by_weight(&sizes, chunk_count)
+}
+
+/// Spreads indexes across `chunk_count` chunks, heaviest first, so chunks end
+/// up with similar total weights.
+fn chunk_indexes_by_weight(weights: &[u64], chunk_count: usize) -> Vec<Vec<usize>> {
+    let mut weighted_indexes = weights.iter().copied().enumerate().collect::<Vec<_>>();
     weighted_indexes.sort_unstable_by(|a, b| match b.1.cmp(&a.1) {
         std::cmp::Ordering::Equal => a.0.cmp(&b.0),
         order => order,
