@@ -18,6 +18,8 @@ Common variables:
 | `KIMI_CODE_HOME` | Override the Kimi Code home directory (default `~/.kimi-code`), used for sessions when `KIMI_DATA_DIR` is unset and for live-quota credentials |
 | `KIMI_CODE_BASE_URL` | Override the Kimi Code API base URL used for the live quota request |
 | `LOG_LEVEL=0` | Silence progress output in automation |
+| `AGENT_BURN_CACHE_DIR` | Override the folder of the Claude log cache (default `~/Library/Caches/agent-burn` on macOS, `$XDG_CACHE_HOME/agent-burn` or `~/.cache/agent-burn` elsewhere) |
+| `AGENT_BURN_NO_CACHE=1` | Parse every Claude log file instead of reusing cached results |
 
 Example:
 

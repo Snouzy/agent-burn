@@ -1,29 +1,26 @@
 use std::{
-    borrow::Cow,
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
-    thread,
 };
 
 use jiff::tz::TimeZone as JiffTimeZone;
-use memchr::memmem;
-use serde::Deserialize;
 
 use crate::{
-    ModelBreakdown, PricingMap, ProjectBreakdown, Result, Speed, TimestampMs, TokenCounts,
-    TokenUsageRaw, UsageSummary, calculate_cost_for_usage,
+    ModelBreakdown, PricingMap, ProjectBreakdown, Result, Speed, TokenCounts, TokenUsageRaw,
+    UsageSummary, calculate_cost_for_usage,
     cli::{CostMode, SharedArgs},
-    fast::{FxHashMap, SmallIndexVec, byte_lines, suffix_string},
-    format_date_tz, log_level, missing_pricing_model_for_usage, parse_ts_timestamp, parse_tz,
+    debug_log,
+    fast::{FxHashMap, SmallIndexVec, suffix_string},
+    format_date_tz, log_level, missing_pricing_model_for_usage, parse_tz,
     project_root::TurnRepositories,
-    touched_paths,
 };
 
 use super::{
-    chunk_file_indexes_by_size, has_unsupported_null_field, is_semver_prefix,
+    cache::default_cache_path,
+    loader::load_scans,
     paths::{claude_paths, extract_project, usage_files},
+    scan::ScannedLine,
     usage_dedupe_hash,
 };
 
@@ -31,6 +28,20 @@ pub(super) fn load_daily_summaries_inner(
     shared: &SharedArgs,
     project_filter: Option<&str>,
     group_by_project: bool,
+) -> Result<Vec<UsageSummary>> {
+    load_daily_summaries_cached(
+        shared,
+        project_filter,
+        group_by_project,
+        default_cache_path().as_deref(),
+    )
+}
+
+fn load_daily_summaries_cached(
+    shared: &SharedArgs,
+    project_filter: Option<&str>,
+    group_by_project: bool,
+    cache_path: Option<&Path>,
 ) -> Result<Vec<UsageSummary>> {
     let paths = claude_paths()?;
     let files = usage_files(&paths, project_filter);
@@ -48,20 +59,13 @@ pub(super) fn load_daily_summaries_inner(
         ))
     };
     let tz = parse_tz(shared.timezone.as_deref());
-    let mode = shared.mode;
-    let loaded_files = if shared.single_thread {
-        files
-            .iter()
-            .map(|file| read_daily_usage_file(file, tz.as_ref(), mode, pricing.as_ref()))
-            .collect::<Vec<_>>()
-    } else {
-        read_daily_usage_files_parallel(&files, tz.as_ref(), mode, pricing.as_ref())
-    };
+    let loaded_files =
+        load_daily_usage_files(&files, cache_path, shared, tz.as_ref(), pricing.as_ref());
 
     let mut deduped_indexes: FxHashMap<u64, SmallIndexVec> = FxHashMap::default();
-    let mut deduped = Vec::with_capacity(loaded_files.iter().map(|file| file.entries.len()).sum());
+    let mut deduped = Vec::with_capacity(loaded_files.iter().map(Vec::len).sum());
     for loaded_file in loaded_files {
-        for entry in loaded_file.entries {
+        for entry in loaded_file {
             if let Some(filter) = project_filter
                 && entry.project.as_ref() != filter
             {
@@ -108,12 +112,6 @@ pub(super) fn load_daily_summaries_inner(
 }
 
 #[derive(Debug)]
-struct DailyLoadedFile {
-    timestamp: Option<TimestampMs>,
-    entries: Vec<DailyLoadedEntry>,
-}
-
-#[derive(Debug)]
 struct DailyLoadedEntry {
     date: String,
     project: Arc<str>,
@@ -129,196 +127,61 @@ struct DailyLoadedEntry {
     is_sidechain: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DailyUsageEntry<'a> {
-    #[serde(borrow, default)]
-    cwd: Option<Cow<'a, str>>,
-    timestamp: String,
-    message: DailyUsageMessage,
-    version: Option<String>,
-    session_id: Option<String>,
-    #[serde(rename = "costUSD")]
-    cost_usd: Option<f64>,
-    request_id: Option<String>,
-    is_sidechain: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum DailyUsageLine<'a> {
-    #[serde(borrow)]
-    Direct(DailyUsageEntry<'a>),
-    #[serde(borrow)]
-    AgentProgress(DailyAgentProgressEntry<'a>),
-}
-
-impl<'a> DailyUsageLine<'a> {
-    fn into_entry(self) -> DailyUsageEntry<'a> {
-        match self {
-            DailyUsageLine::Direct(entry) => entry,
-            DailyUsageLine::AgentProgress(entry) => DailyUsageEntry {
-                cwd: entry.cwd,
-                timestamp: entry.data.message.timestamp,
-                message: entry.data.message.message,
-                version: None,
-                session_id: None,
-                cost_usd: entry.data.message.cost_usd,
-                request_id: entry.data.message.request_id,
-                is_sidechain: entry.data.message.is_sidechain,
-            },
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct DailyAgentProgressEntry<'a> {
-    #[serde(borrow, default)]
-    cwd: Option<Cow<'a, str>>,
-    data: DailyAgentProgressData,
-}
-
-#[derive(Debug, Deserialize)]
-struct DailyAgentProgressData {
-    message: DailyAgentProgressMessage,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DailyAgentProgressMessage {
-    timestamp: String,
-    message: DailyUsageMessage,
-    #[serde(rename = "costUSD")]
-    cost_usd: Option<f64>,
-    request_id: Option<String>,
-    is_sidechain: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DailyUsageMessage {
-    usage: TokenUsageRaw,
-    model: Option<String>,
-    id: Option<String>,
-}
-
-fn read_daily_usage_files_parallel(
+fn load_daily_usage_files(
     files: &[PathBuf],
+    cache_path: Option<&Path>,
+    shared: &SharedArgs,
     tz: Option<&JiffTimeZone>,
-    mode: CostMode,
     pricing: Option<&PricingMap>,
-) -> Vec<DailyLoadedFile> {
-    let worker_count = thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(files.len());
-    if worker_count <= 1 {
-        return files
-            .iter()
-            .map(|file| read_daily_usage_file(file, tz, mode, pricing))
-            .collect();
-    }
-
-    let chunks = chunk_file_indexes_by_size(files, worker_count);
-    thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for chunk in chunks {
-            let tz = tz.cloned();
-            handles.push(scope.spawn(move || {
-                chunk
-                    .into_iter()
-                    .map(|index| {
-                        (
-                            index,
-                            read_daily_usage_file(&files[index], tz.as_ref(), mode, pricing),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            }));
-        }
-        let mut loaded_files = Vec::with_capacity(files.len());
-        loaded_files.resize_with(files.len(), || None);
-        for (index, file) in handles
-            .into_iter()
-            .flat_map(|handle| handle.join().expect("daily usage worker panicked"))
-        {
-            loaded_files[index] = Some(file);
-        }
-        loaded_files
-            .into_iter()
-            .map(|file| file.expect("daily usage worker returned every file"))
-            .collect()
-    })
+) -> Vec<Vec<DailyLoadedEntry>> {
+    let mode = shared.mode;
+    let (loaded_files, stats) =
+        load_scans(files, cache_path, shared.single_thread, |path, lines| {
+            daily_entries_from_scan(path, lines, tz, mode, pricing)
+        });
+    debug_log(
+        shared,
+        format!(
+            "Claude usage files: {} from cache, {} resumed, {} parsed",
+            stats.cached, stats.resumed, stats.parsed
+        ),
+    );
+    loaded_files
 }
 
-fn read_daily_usage_file(
+/// Turns a raw scan into priced, dated entries. Repository roots are resolved
+/// here rather than cached, since repositories can appear or move.
+fn daily_entries_from_scan(
     path: &Path,
+    lines: Vec<ScannedLine>,
     tz: Option<&JiffTimeZone>,
     mode: CostMode,
     pricing: Option<&PricingMap>,
-) -> DailyLoadedFile {
+) -> Vec<DailyLoadedEntry> {
     let project: Arc<str> = Arc::from(extract_project(path));
-    let mut loaded_file = DailyLoadedFile {
-        timestamp: None,
-        entries: Vec::new(),
-    };
-    let Ok(content) = fs::read(path) else {
-        return loaded_file;
-    };
-
-    let usage_marker = memmem::Finder::new(br#""usage":{"#);
-    let tool_use_marker = memmem::Finder::new(br#""tool_use""#);
+    let mut entries: Vec<DailyLoadedEntry> = Vec::new();
     // Sessions can change directory, so usage is attributed per line; lines
     // without a cwd keep the previous one. The repository a turn's tools
     // touched takes precedence over the cwd.
     let mut cwd: Option<Arc<str>> = None;
     let mut turns = TurnRepositories::default();
-    for line in byte_lines(&content) {
-        if usage_marker.find(line).is_none() {
-            continue;
-        }
-        if has_unsupported_null_field(line) {
-            continue;
-        }
-        let Ok(data) = serde_json::from_slice::<DailyUsageLine>(line) else {
-            continue;
-        };
-        let data = data.into_entry();
-        if let Some(line_cwd) = data.cwd.as_deref()
-            && cwd.as_deref() != Some(line_cwd)
-        {
+    for line in lines {
+        if let Some(line_cwd) = line.cwd {
             cwd = Some(Arc::from(line_cwd));
         }
-        if tool_use_marker.find(line).is_some() {
-            touch_tool_paths(&mut turns, line);
+        for path in &line.touched {
+            turns.touch(path);
         }
         let (own_repository, repository) = turns.finish_turn();
-        let Some(timestamp) = parse_ts_timestamp(&data.timestamp) else {
+        let Some(data) = line.usage else {
             continue;
         };
-        loaded_file.timestamp = Some(
-            loaded_file
-                .timestamp
-                .map_or(timestamp, |current| current.min(timestamp)),
-        );
-        if !is_valid_daily_usage_entry(&data) {
-            continue;
-        }
-        let usage = data.message.usage;
-        let cost = calculate_cost_for_usage(
-            data.message.model.as_deref(),
-            usage,
-            data.cost_usd,
-            mode,
-            pricing,
-        );
-        let missing_pricing_model = missing_pricing_model_for_usage(
-            data.message.model.as_deref(),
-            usage,
-            data.cost_usd,
-            mode,
-            pricing,
-        );
-        let model = data.message.model.as_ref().and_then(|model| {
+        let usage = data.usage();
+        let cost_usd = data.cost_usd();
+        let cost = calculate_cost_for_usage(data.model.as_deref(), usage, cost_usd, mode, pricing);
+        let missing_pricing_model =
+            missing_pricing_model_for_usage(data.model.as_deref(), usage, cost_usd, mode, pricing);
+        let model = data.model.as_ref().and_then(|model| {
             if model == "<synthetic>" {
                 None
             } else if matches!(usage.speed, Some(Speed::Fast)) {
@@ -330,15 +193,15 @@ fn read_daily_usage_file(
         if let Some(own) = &own_repository {
             // Claude logs one line per content block; earlier blocks of the
             // same message belong to the repository its tool call touched.
-            for entry in loaded_file.entries.iter_mut().rev() {
-                if entry.message_id.is_none() || entry.message_id != data.message.id {
+            for entry in entries.iter_mut().rev() {
+                if entry.message_id.is_none() || entry.message_id != data.message_id {
                     break;
                 }
                 entry.repository = Some(Arc::clone(own));
             }
         }
-        loaded_file.entries.push(DailyLoadedEntry {
-            date: format_date_tz(timestamp, tz),
+        entries.push(DailyLoadedEntry {
+            date: format_date_tz(data.timestamp(), tz),
             project: Arc::clone(&project),
             cwd: cwd.clone(),
             repository,
@@ -346,70 +209,19 @@ fn read_daily_usage_file(
             cost,
             model,
             missing_pricing_model,
-            message_id: data.message.id,
+            message_id: data.message_id,
             request_id: data.request_id,
             is_sidechain: data.is_sidechain,
         });
     }
     if let Some(first) = turns.first() {
-        for entry in &mut loaded_file.entries {
+        for entry in &mut entries {
             entry.repository.get_or_insert_with(|| Arc::clone(first));
         }
     }
-    loaded_file
+    entries
 }
 
-fn touch_tool_paths(turns: &mut TurnRepositories, line: &[u8]) {
-    for key in ["file_path", "path", "notebook_path"] {
-        for path in touched_paths::key_paths(line, key) {
-            turns.touch(path);
-        }
-    }
-    for path in touched_paths::cd_paths(line) {
-        turns.touch(path);
-    }
-}
-
-fn is_valid_daily_usage_entry(data: &DailyUsageEntry<'_>) -> bool {
-    if data
-        .version
-        .as_deref()
-        .is_some_and(|version| !is_semver_prefix(version))
-    {
-        return false;
-    }
-    if data
-        .session_id
-        .as_deref()
-        .is_some_and(|session_id| session_id.is_empty())
-    {
-        return false;
-    }
-    if data
-        .request_id
-        .as_deref()
-        .is_some_and(|request_id| request_id.is_empty())
-    {
-        return false;
-    }
-    if data
-        .message
-        .id
-        .as_deref()
-        .is_some_and(|message_id| message_id.is_empty())
-    {
-        return false;
-    }
-    if data
-        .message
-        .model
-        .as_deref()
-        .is_some_and(|model| model.is_empty())
-    {
-        return false;
-    }
-    true
-}
 fn daily_usage_token_total(entry: &DailyLoadedEntry) -> u64 {
     entry.usage.input_tokens
         + entry.usage.output_tokens
@@ -586,6 +398,9 @@ impl DailyAccumulator {
         }
     }
 }
+
+#[cfg(test)]
+mod cache_tests;
 
 #[cfg(test)]
 mod tests {
@@ -905,17 +720,6 @@ mod tests {
             Some("msg-sidechain-answer")
         );
         assert_eq!(deduped[1].usage.cache_read_input_tokens, 700);
-    }
-
-    #[test]
-    fn propagates_sidechain_metadata_from_agent_progress_lines() {
-        let data = serde_json::from_str::<super::DailyUsageLine>(
-            r#"{"data":{"message":{"timestamp":"2026-03-29T07:00:00.000Z","requestId":"req-sidechain","isSidechain":true,"message":{"usage":{"input_tokens":0,"output_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":20},"model":"claude-sonnet-4-20250514","id":"msg-sidechain"}}}}"#,
-        )
-        .unwrap()
-        .into_entry();
-
-        assert_eq!(data.is_sidechain, Some(true));
     }
 
     struct DailyEntryFixture {
