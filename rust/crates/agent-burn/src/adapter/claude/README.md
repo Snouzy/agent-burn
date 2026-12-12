@@ -38,6 +38,21 @@ The term `session` has two meanings in this codebase:
 
 Malformed JSONL lines are skipped during parsing.
 
+Log cache:
+
+- Daily loads (`summary`, `harness claude`) keep a SQLite cache of each file's
+  raw scan (`cache.rs`, `scan.rs`, `loader.rs`), keyed by path, size, and
+  mtime. Unchanged files are not read; files that grew are scanned from the
+  end of their last complete line, after checking that the bytes before it
+  are unchanged; other files are scanned again; deleted files are pruned.
+- Scans hold raw data only (timestamps, cwd changes, touched paths, tokens,
+  model, ids, sidechain flag, `costUSD` bits). Costs, dates, and repository
+  roots are derived on every run, so pricing, `--timezone`, and new
+  repositories always apply.
+- `AGENT_BURN_CACHE_DIR` overrides the cache folder and `AGENT_BURN_NO_CACHE=1`
+  disables it. Any cache failure falls back to parsing the files. Bump
+  `CACHE_VERSION` in `cache.rs` when the scan format or its parsing changes.
+
 Live `summary --value --json` can include `claudeAccount`. Agent Burn reads
 `https://api.anthropic.com/api/oauth/usage` with the signed-in Claude Code
 OAuth token. The parser accepts the modern `limits` array (`session`,
